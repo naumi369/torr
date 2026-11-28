@@ -1,6 +1,6 @@
 """
-Streamlit Torrent & Magnet Downloader (Reliable version)
-Works with pure libtorrent. Better error reporting.
+Streamlit Torrent & Magnet Downloader
+Modern UI + Folder Browse button + pure libtorrent
 """
 
 import streamlit as st
@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Dict, Any
 
 # ---------------------------------------------------------------------------
-# Try to import libtorrent early so we can show a clear error
+# libtorrent import
 # ---------------------------------------------------------------------------
 try:
     import libtorrent as lt
@@ -24,7 +24,7 @@ except ImportError as e:
     LIBTORRENT_ERROR = str(e)
 
 # ---------------------------------------------------------------------------
-# Configuration
+# Paths & History
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).parent
 DEFAULT_DOWNLOAD_DIR = BASE_DIR / "downloads"
@@ -34,9 +34,7 @@ HISTORY_FILE = HISTORY_DIR / "history.json"
 DEFAULT_DOWNLOAD_DIR.mkdir(exist_ok=True)
 HISTORY_DIR.mkdir(exist_ok=True)
 
-# ---------------------------------------------------------------------------
-# History helpers
-# ---------------------------------------------------------------------------
+
 def load_history() -> list:
     if HISTORY_FILE.exists():
         try:
@@ -60,7 +58,7 @@ def add_to_history(entry: Dict[str, Any]):
     key = entry.get("info_hash") or entry.get("magnet") or entry.get("name")
     history = [h for h in history if (h.get("info_hash") or h.get("magnet") or h.get("name")) != key]
     history.insert(0, entry)
-    save_history(history[:100])
+    save_history(history[:80])
 
 
 # ---------------------------------------------------------------------------
@@ -71,7 +69,7 @@ def init_state():
         "is_downloading": False,
         "is_paused": False,
         "progress": 0.0,
-        "status_text": "Ready",
+        "status_text": "Ready to download",
         "speed_down": 0.0,
         "speed_up": 0.0,
         "num_seeds": 0,
@@ -80,7 +78,7 @@ def init_state():
         "downloaded": 0,
         "name": "",
         "info_hash": "",
-        "save_path": str(DEFAULT_DOWNLOAD_DIR),
+        "save_path": str(DEFAULT_DOWNLOAD_DIR.resolve()),
         "magnet_or_file": "",
         "min_seeders": 0,
         "error": None,
@@ -89,6 +87,7 @@ def init_state():
         "handle": None,
         "session": None,
         "stop_flag": False,
+        "eta": "—",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -99,30 +98,61 @@ init_state()
 
 
 def log(msg: str):
-    """Add a log line that the user can see."""
-    timestamp = datetime.now().strftime("%H:%M:%S")
-    st.session_state.logs.append(f"[{timestamp}] {msg}")
-    # Keep only last 30 lines
-    st.session_state.logs = st.session_state.logs[-30:]
+    ts = datetime.now().strftime("%H:%M:%S")
+    st.session_state.logs.append(f"[{ts}] {msg}")
+    st.session_state.logs = st.session_state.logs[-40:]
+
+
+def format_size(nbytes: float) -> str:
+    if nbytes < 1024:
+        return f"{nbytes:.0f} B"
+    elif nbytes < 1024 ** 2:
+        return f"{nbytes / 1024:.1f} KB"
+    elif nbytes < 1024 ** 3:
+        return f"{nbytes / (1024 ** 2):.1f} MB"
+    else:
+        return f"{nbytes / (1024 ** 3):.2f} GB"
+
+
+def format_speed(kb_s: float) -> str:
+    if kb_s < 1024:
+        return f"{kb_s:.1f} KB/s"
+    return f"{kb_s / 1024:.2f} MB/s"
 
 
 # ---------------------------------------------------------------------------
-# Download worker (runs in background thread)
+# Folder browser (works on local desktop)
+# ---------------------------------------------------------------------------
+def browse_folder():
+    """Open native folder picker. Returns selected path or None."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        folder = filedialog.askdirectory(title="Select download folder")
+        root.destroy()
+        return folder if folder else None
+    except Exception as e:
+        st.session_state.error = f"Folder browser failed: {e}"
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Download worker
 # ---------------------------------------------------------------------------
 def download_worker(magnet_or_path: str, save_path: str, min_seeders: int):
-    """Pure libtorrent download loop – more reliable than torrentp wrapper."""
     try:
-        log("Creating libtorrent session...")
+        log("Starting libtorrent session...")
         ses = lt.session()
         ses.listen_on(6881, 6891)
-
-        # Enable DHT + LSD for better peer finding
         ses.add_dht_router("router.bittorrent.com", 6881)
         ses.add_dht_router("router.utorrent.com", 6881)
         ses.add_dht_router("dht.transmissionbt.com", 6881)
         ses.start_dht()
         ses.start_lsd()
-
         st.session_state.session = ses
 
         params = {
@@ -135,9 +165,9 @@ def download_worker(magnet_or_path: str, save_path: str, min_seeders: int):
             params["url"] = magnet_or_path
             handle = ses.add_torrent(params)
         else:
-            log(f"Loading torrent file: {magnet_or_path}")
+            log(f"Loading .torrent file: {magnet_or_path}")
             if not os.path.isfile(magnet_or_path):
-                st.session_state.error = f"Torrent file not found: {magnet_or_path}"
+                st.session_state.error = f"File not found: {magnet_or_path}"
                 st.session_state.is_downloading = False
                 return
             info = lt.torrent_info(magnet_or_path)
@@ -145,21 +175,20 @@ def download_worker(magnet_or_path: str, save_path: str, min_seeders: int):
             handle = ses.add_torrent(params)
 
         st.session_state.handle = handle
-        log("Torrent added. Waiting for metadata...")
+        log("Torrent added → waiting for metadata...")
 
-        # Wait for metadata (max ~3 minutes)
         for i in range(180):
             if st.session_state.stop_flag:
-                log("Stopped by user while waiting for metadata")
+                log("Stopped while waiting for metadata")
                 return
             if handle.has_metadata():
                 break
             time.sleep(1)
-            if i % 10 == 0:
-                log(f"Still waiting for metadata... ({i}s)")
+            if i % 15 == 0 and i > 0:
+                log(f"Still fetching metadata... {i}s")
 
         if not handle.has_metadata():
-            st.session_state.error = "Timeout: Could not fetch metadata. Magnet may be dead or network is blocked."
+            st.session_state.error = "Timeout waiting for metadata. The magnet may be dead or network is blocked."
             st.session_state.is_downloading = False
             log("ERROR: Metadata timeout")
             return
@@ -168,57 +197,66 @@ def download_worker(magnet_or_path: str, save_path: str, min_seeders: int):
         st.session_state.name = ti.name()
         st.session_state.total_size = ti.total_size()
         st.session_state.info_hash = str(handle.info_hash())
-        log(f"Metadata received: {ti.name()} ({ti.total_size() / (1024**2):.1f} MB)")
+        log(f"Metadata OK → {ti.name()} ({format_size(ti.total_size())})")
 
-        # Optional: wait for minimum seeders
         if min_seeders > 0:
-            log(f"Waiting for at least {min_seeders} seeders...")
+            log(f"Waiting for ≥ {min_seeders} seeders...")
             while not st.session_state.stop_flag:
                 s = handle.status()
                 st.session_state.num_seeds = s.num_seeds
                 st.session_state.num_peers = s.num_peers
                 if s.num_seeds >= min_seeders:
-                    log(f"Got {s.num_seeds} seeders – starting download")
+                    log(f"Got {s.num_seeds} seeders – downloading")
                     break
                 time.sleep(2)
 
-        log("Downloading...")
+        log("Download in progress...")
 
-        # Main download loop
         while not st.session_state.stop_flag:
             s = handle.status()
 
             if st.session_state.is_paused:
-                if not handle.status().paused:
+                if not s.paused:
                     handle.pause()
                 time.sleep(1)
                 continue
             else:
-                if handle.status().paused:
+                if s.paused:
                     handle.resume()
 
             progress = s.progress
             st.session_state.progress = progress
             st.session_state.downloaded = s.total_done
-            st.session_state.speed_down = s.download_rate / 1024  # KB/s
+            st.session_state.speed_down = s.download_rate / 1024
             st.session_state.speed_up = s.upload_rate / 1024
             st.session_state.num_seeds = s.num_seeds
             st.session_state.num_peers = s.num_peers
 
+            # Simple ETA
+            remaining = st.session_state.total_size - st.session_state.downloaded
+            if st.session_state.speed_down > 1:
+                seconds = remaining / (st.session_state.speed_down * 1024)
+                if seconds < 60:
+                    st.session_state.eta = f"{int(seconds)}s"
+                elif seconds < 3600:
+                    st.session_state.eta = f"{int(seconds // 60)}m {int(seconds % 60)}s"
+                else:
+                    st.session_state.eta = f"{int(seconds // 3600)}h {int((seconds % 3600) // 60)}m"
+            else:
+                st.session_state.eta = "—"
+
             st.session_state.status_text = (
-                f"{progress*100:.1f}%  |  "
-                f"↓ {st.session_state.speed_down:.1f} KB/s  |  "
-                f"↑ {st.session_state.speed_up:.1f} KB/s  |  "
-                f"Seeds: {s.num_seeds}  Peers: {s.num_peers}"
+                f"{progress * 100:.1f}%  ·  "
+                f"↓ {format_speed(st.session_state.speed_down)}  ·  "
+                f"Seeds {s.num_seeds}  ·  Peers {s.num_peers}"
             )
 
             if s.is_seeding or progress >= 0.999:
                 st.session_state.progress = 1.0
                 st.session_state.finished = True
-                st.session_state.status_text = "✅ Download complete!"
+                st.session_state.status_text = "Download complete"
                 st.session_state.is_downloading = False
-                log("Download finished successfully")
-
+                log("Finished successfully")
                 add_to_history({
                     "name": st.session_state.name,
                     "info_hash": st.session_state.info_hash,
@@ -233,15 +271,15 @@ def download_worker(magnet_or_path: str, save_path: str, min_seeders: int):
             time.sleep(1)
 
     except Exception as e:
-        st.session_state.error = f"Error: {type(e).__name__}: {e}"
+        st.session_state.error = f"{type(e).__name__}: {e}"
         st.session_state.is_downloading = False
-        log(f"EXCEPTION: {e}")
+        log(f"EXCEPTION → {e}")
     finally:
         st.session_state.is_downloading = False
 
 
 # ---------------------------------------------------------------------------
-# UI
+# Page config & custom CSS
 # ---------------------------------------------------------------------------
 st.set_page_config(
     page_title="Torrent Downloader",
@@ -250,107 +288,145 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-st.title("🧲 Torrent & Magnet Downloader")
-st.caption("Local hard-drive save • History • Seeders control • Resume friendly")
+st.markdown("""
+<style>
+    .block-container { padding-top: 1.5rem; padding-bottom: 2rem; }
+    div[data-testid="stMetric"] {
+        background: rgba(255,255,255,0.04);
+        border: 1px solid rgba(255,255,255,0.08);
+        border-radius: 12px;
+        padding: 12px 16px;
+    }
+    .stProgress > div > div > div > div {
+        background: linear-gradient(90deg, #ff4b4b, #ff6b6b);
+    }
+</style>
+""", unsafe_allow_html=True)
 
-# Show libtorrent status immediately
+# ---------------------------------------------------------------------------
+# Header
+# ---------------------------------------------------------------------------
+st.markdown("## 🧲 Torrent & Magnet Downloader")
+st.caption("Local save · Live progress · History · Seeders control")
+
+# ---------------------------------------------------------------------------
+# libtorrent check
+# ---------------------------------------------------------------------------
 if not LIBTORRENT_OK:
     st.error(
-        f"**libtorrent is not installed correctly.**\n\n"
-        f"Error: `{LIBTORRENT_ERROR}`\n\n"
-        "**Fix for Windows:**\n"
-        "1. Open PowerShell / CMD as Administrator\n"
-        "2. Run: `pip uninstall libtorrent -y`\n"
-        "3. Run: `pip install libtorrent`\n"
-        "4. Restart the Streamlit app\n\n"
-        "If it still fails, try: `pip install python-libtorrent`"
+        f"**libtorrent is missing or broken**\n\n"
+        f"`{LIBTORRENT_ERROR}`\n\n"
+        "Fix (Windows):\n"
+        "```\npip uninstall libtorrent -y\npip install libtorrent\n```\n"
+        "Then restart the app."
     )
     st.stop()
 
+# ---------------------------------------------------------------------------
 # Sidebar
+# ---------------------------------------------------------------------------
 with st.sidebar:
-    st.header("Settings")
-    save_path = st.text_input(
-        "Download folder",
-        value=st.session_state.save_path,
-        help="Full path where files will be saved (example: D:\\Movies)",
-    )
+    st.markdown("### 📁 Download Location")
+
+    path_col, btn_col = st.columns([4, 1])
+    with path_col:
+        save_path = st.text_input(
+            "Folder path",
+            value=st.session_state.save_path,
+            label_visibility="collapsed",
+            placeholder="Select or type a folder path",
+        )
+    with btn_col:
+        st.write("")
+        if st.button("📂", help="Browse for folder", use_container_width=True):
+            selected = browse_folder()
+            if selected:
+                st.session_state.save_path = selected
+                st.rerun()
+
     st.session_state.save_path = save_path
 
+    st.markdown("---")
+    st.markdown("### ⚙️ Options")
     min_seeders = st.number_input(
-        "Minimum seeders (0 = no wait)",
+        "Minimum seeders",
         min_value=0,
-        max_value=100,
+        max_value=200,
         value=st.session_state.min_seeders,
+        help="Wait until this many seeders are available (0 = start immediately)",
     )
     st.session_state.min_seeders = min_seeders
 
-    st.divider()
-    st.header("History")
+    st.markdown("---")
+    st.markdown("### 🕘 Recent Downloads")
     history = load_history()
-    if history:
-        for i, h in enumerate(history[:12]):
-            name = h.get("name") or "Unknown"
-            status = h.get("status", "?")
-            size_mb = (h.get("total_size") or 0) / (1024 * 1024)
-            st.markdown(f"**{name[:45]}**")
-            st.caption(f"{status} • {size_mb:.1f} MB")
-            if h.get("magnet") and st.button("Re-add", key=f"readd_{i}"):
-                st.session_state.magnet_or_file = h["magnet"]
-                st.rerun()
+    if not history:
+        st.caption("No history yet")
     else:
-        st.info("No history yet")
+        for i, h in enumerate(history[:10]):
+            name = h.get("name") or "Unknown"
+            size = format_size(h.get("total_size") or 0)
+            st.markdown(f"**{name[:38]}**")
+            st.caption(f"{h.get('status', '?')} · {size}")
+            if h.get("magnet"):
+                if st.button("Re-add", key=f"hist_{i}", use_container_width=True):
+                    st.session_state.magnet_or_file = h["magnet"]
+                    st.rerun()
 
-# Main area
-col1, col2 = st.columns([3, 1])
-
-with col1:
+# ---------------------------------------------------------------------------
+# Main content
+# ---------------------------------------------------------------------------
+with st.container():
+    st.markdown("#### Add Torrent")
     magnet = st.text_area(
         "Magnet link or path to .torrent file",
         value=st.session_state.magnet_or_file,
-        height=110,
-        placeholder="magnet:?xt=urn:btih:...",
+        height=100,
+        placeholder="magnet:?xt=urn:btih:............",
+        label_visibility="collapsed",
     )
     st.session_state.magnet_or_file = magnet
 
-with col2:
-    st.write("")
-    st.write("")
-    start_btn = st.button(
-        "▶ Start Download",
-        type="primary",
-        use_container_width=True,
-        disabled=st.session_state.is_downloading,
-    )
-    pause_btn = st.button(
-        "⏸ Pause",
-        use_container_width=True,
-        disabled=not st.session_state.is_downloading or st.session_state.is_paused,
-    )
-    resume_btn = st.button(
-        "⏯ Resume",
-        use_container_width=True,
-        disabled=not st.session_state.is_paused,
-    )
-    stop_btn = st.button(
-        "⏹ Stop",
-        use_container_width=True,
-        disabled=not st.session_state.is_downloading,
-    )
+    b1, b2, b3, b4, spacer = st.columns([1.4, 1, 1, 1, 3])
+    with b1:
+        start_btn = st.button(
+            "▶  Start",
+            type="primary",
+            use_container_width=True,
+            disabled=st.session_state.is_downloading,
+        )
+    with b2:
+        pause_btn = st.button(
+            "⏸ Pause",
+            use_container_width=True,
+            disabled=not st.session_state.is_downloading or st.session_state.is_paused,
+        )
+    with b3:
+        resume_btn = st.button(
+            "⏯ Resume",
+            use_container_width=True,
+            disabled=not st.session_state.is_paused,
+        )
+    with b4:
+        stop_btn = st.button(
+            "⏹ Stop",
+            use_container_width=True,
+            disabled=not st.session_state.is_downloading,
+        )
 
-# Button actions
+# ---------------------------------------------------------------------------
+# Button logic
+# ---------------------------------------------------------------------------
 if start_btn:
     if not magnet.strip():
-        st.warning("Please paste a magnet link or torrent file path first.")
+        st.warning("Paste a magnet link or .torrent path first.")
     else:
-        # Make sure folder exists
         try:
             Path(save_path).mkdir(parents=True, exist_ok=True)
         except Exception as e:
-            st.error(f"Cannot create download folder: {e}")
+            st.error(f"Cannot create folder: {e}")
             st.stop()
 
-        # Reset state
         st.session_state.is_downloading = True
         st.session_state.is_paused = False
         st.session_state.stop_flag = False
@@ -361,80 +437,79 @@ if start_btn:
         st.session_state.info_hash = ""
         st.session_state.logs = []
         st.session_state.status_text = "Starting..."
+        st.session_state.eta = "—"
 
-        log(f"Starting download to: {save_path}")
-
+        log(f"Target folder → {save_path}")
         t = threading.Thread(
             target=download_worker,
             args=(magnet.strip(), save_path, min_seeders),
             daemon=True,
         )
         t.start()
-        time.sleep(0.5)  # give thread a moment to start
+        time.sleep(0.4)
         st.rerun()
 
 if pause_btn:
     st.session_state.is_paused = True
-    log("Paused by user")
+    log("Paused")
     st.rerun()
 
 if resume_btn:
     st.session_state.is_paused = False
-    log("Resumed by user")
+    log("Resumed")
     st.rerun()
 
 if stop_btn:
     st.session_state.stop_flag = True
     st.session_state.is_downloading = False
     st.session_state.is_paused = False
-    st.session_state.status_text = "Stopped by user"
+    st.session_state.status_text = "Stopped"
     log("Stopped by user")
     st.rerun()
 
+# ---------------------------------------------------------------------------
 # Status section
-st.divider()
-st.subheader("Status")
+# ---------------------------------------------------------------------------
+st.markdown("---")
+st.markdown("#### Status")
 
 if st.session_state.error:
     st.error(st.session_state.error)
 
 if st.session_state.name:
-    st.write(f"**Name:** {st.session_state.name}")
+    st.markdown(f"**{st.session_state.name}**")
 if st.session_state.info_hash:
     st.code(st.session_state.info_hash, language=None)
 
-# Progress
-st.progress(st.session_state.progress, text=f"{st.session_state.progress*100:.1f}%")
+progress_pct = st.session_state.progress
+st.progress(progress_pct, text=f"{progress_pct * 100:.1f}% complete")
 
-# Metrics
-m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("Downloaded", f"{st.session_state.downloaded / (1024**2):.1f} MB")
-m2.metric("Total", f"{st.session_state.total_size / (1024**2):.1f} MB")
-m3.metric("↓ Speed", f"{st.session_state.speed_down:.1f} KB/s")
-m4.metric("Seeds", st.session_state.num_seeds)
-m5.metric("Peers", st.session_state.num_peers)
+c1, c2, c3, c4, c5, c6 = st.columns(6)
+c1.metric("Downloaded", format_size(st.session_state.downloaded))
+c2.metric("Total Size", format_size(st.session_state.total_size))
+c3.metric("↓ Speed", format_speed(st.session_state.speed_down))
+c4.metric("↑ Speed", format_speed(st.session_state.speed_up))
+c5.metric("Seeds", st.session_state.num_seeds)
+c6.metric("ETA", st.session_state.eta)
 
-st.info(st.session_state.status_text)
-
-if st.session_state.finished:
-    st.success(f"✅ Finished! Files saved in: `{st.session_state.save_path}`")
+if st.session_state.is_paused:
+    st.warning("⏸ Paused")
+elif st.session_state.finished:
+    st.success(f"✅ Finished — files saved to `{st.session_state.save_path}`")
     st.balloons()
+else:
+    st.info(st.session_state.status_text)
 
-# Live logs (very useful for debugging)
-with st.expander("Live logs (click to expand)", expanded=True):
+with st.expander("Live activity log", expanded=st.session_state.is_downloading or bool(st.session_state.logs)):
     if st.session_state.logs:
-        for line in st.session_state.logs:
-            st.text(line)
+        log_text = "\n".join(st.session_state.logs)
+        st.code(log_text, language=None)
     else:
-        st.caption("No logs yet. Click Start Download to begin.")
+        st.caption("Logs will appear here when a download starts.")
 
-# Auto refresh while downloading
 if st.session_state.is_downloading:
-    time.sleep(1.2)
+    time.sleep(1.1)
     st.rerun()
 
-st.divider()
-st.caption(
-    "Keep this browser tab and the terminal running while downloading. "
-    "Closing the terminal stops the download."
-)
+st.markdown("---")
+st.caption("Keep this window and the terminal open while downloading. Closing the terminal stops the process.")
