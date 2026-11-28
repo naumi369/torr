@@ -1,0 +1,6 @@
+streamlit>=1.28.0
+torrentp>=0.0.6
+libtorrent
+aiofiles
+pandas
+python-dateutil
