@@ -1,24 +1,31 @@
 """
-Streamlit Torrent & Magnet Downloader  (v2)
+Streamlit Torrent & Magnet Downloader  (v3)
 
-Requirements:  pip install "streamlit>=1.37" "libtorrent>=2.0"
+Requirements:  pip install "streamlit>=1.37" "libtorrent>=2.0" pandas
 Run:           streamlit run app.py
 
-What changed vs v1 (short version):
-  * No more st.session_state access from background threads (that was the root cause of
-    flaky/frozen progress). A single TorrentManager lives in @st.cache_resource, owns one
-    libtorrent session, and a small monitor thread that never touches Streamlit.
-  * Multiple torrents at once, per-torrent pause/resume/remove (optionally delete files).
-  * Live UI via st.fragment(run_every=...) instead of sleep + st.rerun() (no full-page flicker).
-  * Modern libtorrent 2.x API (with fallbacks for 1.2): settings pack, parse_magnet_uri,
-    torrent flags, info_hashes.
-  * "Minimum seeders" now really gates the download (v1 only delayed the status display).
-  * Speed limits, sequential mode, disk-space warning, .torrent upload, multi-line magnet paste,
-    queue persistence across restarts, safer history writes, folder picker in a subprocess.
+Optional environment variables
+  TORRENT_APP_PASSWORD   require a password before the UI is shown (or put `password = "..."`
+                         in .streamlit/secrets.toml). Strongly recommended if you ever bind the
+                         server to anything other than localhost.
+  TORRENT_ROOT           restrict download folders to this directory tree.
+
+Features
+  * One shared libtorrent session (TorrentManager) + a monitor thread that never touches Streamlit
+  * Multiple torrents, per-torrent pause / resume / remove (optionally delete files)
+  * File selection (choose which files of a torrent to download)
+  * Seeding policy: stop / until ratio / for N minutes / forever  (global default + per-torrent)
+  * Fast-resume data: saved periodically and on shutdown, restored on restart
+  * Per-torrent speed limits, global limits, max simultaneous downloads, queue ordering
+  * Peer, tracker and info views, force re-announce / force recheck
+  * Auto-sort finished downloads into subfolders (by type and/or month)
+  * Optional password gate and download-root restriction
 """
 
 from __future__ import annotations
 
+import atexit
+import hmac
 import json
 import os
 import shutil
@@ -31,6 +38,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import pandas as pd
 import streamlit as st
 
 st.set_page_config(
@@ -54,26 +62,59 @@ except ImportError as e:  # pragma: no cover
     LIBTORRENT_ERROR = str(e)
 
 # ---------------------------------------------------------------------------
-# Paths, constants, history
+# Paths & constants
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).parent
 DEFAULT_DOWNLOAD_DIR = BASE_DIR / "downloads"
 DATA_DIR = BASE_DIR / "history"
-TORRENT_DIR = DATA_DIR / "torrents"          # uploaded .torrent files are kept here
+TORRENT_DIR = DATA_DIR / "torrents"      # uploaded .torrent files
+RESUME_DIR = DATA_DIR / "resume"         # fast-resume data, one file per info-hash
 HISTORY_FILE = DATA_DIR / "history.json"
-QUEUE_FILE = DATA_DIR / "queue.json"         # unfinished torrents, restored on restart
+QUEUE_FILE = DATA_DIR / "queue.json"     # torrents to restore on restart
 
-for _d in (DEFAULT_DOWNLOAD_DIR, DATA_DIR, TORRENT_DIR):
+for _d in (DEFAULT_DOWNLOAD_DIR, DATA_DIR, TORRENT_DIR, RESUME_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 HISTORY_LIMIT = 80
 MONITOR_INTERVAL = 2.0          # seconds between monitor ticks
 METADATA_WARN_SECS = 120        # warn if a magnet still has no metadata after this long
-SEED_WAIT_TIMEOUT = 600         # give up waiting for min seeders after this long, start anyway
+SEED_WAIT_TIMEOUT = 600         # stop waiting for min seeders after this long
+RESUME_INTERVAL = 300           # request fast-resume data this often
+SHUTDOWN_RESUME_WAIT = 8        # seconds to wait for resume data on exit
+
+DEFAULT_POLICY = {"mode": "stop", "ratio": 1.0, "minutes": 60}
+SEED_MODES = {
+    "Stop when finished": "stop",
+    "Seed until ratio": "ratio",
+    "Seed for a set time": "time",
+    "Seed forever": "forever",
+}
+SORT_MODES = {
+    "Off": "off",
+    "By type": "type",
+    "By month": "month",
+    "By type, then month": "type_month",
+}
+
+_EXT_GROUPS = {
+    "Video": "mkv mp4 avi mov wmv flv webm m4v mpg mpeg ts m2ts",
+    "Audio": "mp3 flac wav aac ogg m4a opus wma alac",
+    "Images": "jpg jpeg png gif bmp webp tiff svg raw",
+    "Documents": "pdf epub mobi azw3 doc docx txt odt rtf cbz cbr djvu",
+    "Archives": "zip rar 7z tar gz bz2 xz",
+    "Software": "exe msi iso dmg pkg deb rpm appimage apk",
+}
+EXT_CATEGORY = {f".{ext}": cat for cat, exts in _EXT_GROUPS.items() for ext in exts.split()}
+
+_root_env = os.environ.get("TORRENT_ROOT")
+ALLOWED_ROOT: Optional[Path] = Path(_root_env).expanduser().resolve() if _root_env else None
 
 _FILE_LOCK = threading.Lock()
 
 
+# ---------------------------------------------------------------------------
+# JSON / history helpers
+# ---------------------------------------------------------------------------
 def _read_json(path: Path, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -145,6 +186,10 @@ def format_eta(seconds: Optional[float]) -> str:
     return f"{seconds // 86400}d {(seconds % 86400) // 3600}h"
 
 
+def _to_text(v) -> str:
+    return v.decode("utf-8", "replace") if isinstance(v, (bytes, bytearray)) else str(v)
+
+
 # ---------------------------------------------------------------------------
 # libtorrent compatibility helpers (2.x preferred, 1.2 tolerated)
 # ---------------------------------------------------------------------------
@@ -178,6 +223,20 @@ def _error_text(status) -> str:
     return ""
 
 
+def _kb_to_limit(kb: int) -> int:
+    return -1 if int(kb) <= 0 else int(kb) * 1024
+
+
+def categorize(ti) -> str:
+    """Pick the dominant file category of a torrent by total bytes."""
+    sizes: Dict[str, int] = {}
+    fs = ti.files()
+    for i in range(fs.num_files()):
+        cat = EXT_CATEGORY.get(Path(fs.file_path(i)).suffix.lower(), "Other")
+        sizes[cat] = sizes.get(cat, 0) + fs.file_size(i)
+    return max(sizes, key=sizes.get) if sizes else "Other"
+
+
 STATE_LABELS = {
     "checking_files": "Checking files",
     "checking_resume_data": "Checking files",
@@ -188,6 +247,11 @@ STATE_LABELS = {
     "allocating": "Allocating",
 }
 
+DEFAULT_OPTS: Dict[str, Any] = dict(
+    min_seeders=0, sequential=False, seed_policy=DEFAULT_POLICY, sort_mode="off",
+    down_kb=0, up_kb=0, file_prios=None, sorted=False, base_path=None, added_at=None,
+)
+
 
 # ---------------------------------------------------------------------------
 # Torrent manager (single instance, shared by all browser sessions)
@@ -197,20 +261,24 @@ class TorrentManager:
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
+        self._alert_lock = threading.Lock()
         self.items: Dict[str, Dict[str, Any]] = {}
         self.logs: deque = deque(maxlen=200)
         self.toasts: deque = deque()
-        self.stop_on_finish = True
         self._limits = (None, None)
+        self._active = None
+        self._stopping = False
+        self._last_resume = time.time()
         self.session = self._make_session()
         self._restore_queue()
         threading.Thread(target=self._monitor, daemon=True, name="torrent-monitor").start()
+        atexit.register(self.shutdown)
 
     # -- session ----------------------------------------------------------
     def _make_session(self):
         self.log("Starting libtorrent session…")
         settings = {
-            "user_agent": "StreamlitTorrent/2.0",
+            "user_agent": "StreamlitTorrent/3.0",
             "listen_interfaces": "0.0.0.0:6881,[::]:6881",
             "enable_dht": True,
             "enable_lsd": True,
@@ -219,6 +287,9 @@ class TorrentManager:
             "dht_bootstrap_nodes": (
                 "router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881"
             ),
+            "active_limit": 200,
+            "active_seeds": 100,
+            "active_checking": 2,
         }
         try:
             return lt.session(settings)
@@ -239,6 +310,12 @@ class TorrentManager:
             "upload_rate_limit": int(up_kb) * 1024,
         })
 
+    def set_active_limits(self, max_downloads: int) -> None:
+        if max_downloads == self._active:
+            return
+        self._active = max_downloads
+        self.session.apply_settings({"active_downloads": int(max_downloads)})
+
     # -- logging ----------------------------------------------------------
     def log(self, msg: str) -> None:
         with self.lock:
@@ -250,38 +327,127 @@ class TorrentManager:
             self.toasts.clear()
             return out
 
+    # -- fast-resume data ---------------------------------------------------
+    def _resume_flags(self):
+        return getattr(getattr(lt, "torrent_handle", None), "save_info_dict", 0)
+
+    def _request_resume(self, h) -> bool:
+        try:
+            if h.is_valid() and h.status().has_metadata:
+                h.save_resume_data(self._resume_flags())
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _write_resume(self, alert) -> None:
+        try:
+            try:
+                buf = lt.write_resume_data_buf(alert.params)
+            except AttributeError:
+                buf = lt.bencode(lt.write_resume_data(alert.params))
+            path = RESUME_DIR / f"{_hash_of(alert.handle)}.fastresume"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_bytes(bytes(buf))
+            os.replace(tmp, path)
+        except Exception as e:
+            self.log(f"Resume data write failed: {e}")
+
+    def _load_resume(self, hid: Optional[str]):
+        if not hid:
+            return None
+        path = RESUME_DIR / f"{hid}.fastresume"
+        if not path.exists():
+            return None
+        try:
+            return lt.read_resume_data(path.read_bytes())
+        except Exception:
+            return None
+
+    def _process_alerts(self) -> None:
+        with self._alert_lock:
+            for a in self.session.pop_alerts():
+                try:
+                    if isinstance(a, lt.save_resume_data_alert):
+                        self._write_resume(a)
+                    elif isinstance(a, (lt.torrent_error_alert, lt.file_error_alert)):
+                        self.log(f"⚠ {a.message()}")
+                except Exception:
+                    pass
+
+    def shutdown(self) -> None:
+        """Called at interpreter exit: flush fast-resume data and the queue."""
+        if self._stopping:
+            return
+        self._stopping = True
+        try:
+            with self.lock:
+                handles = [it["handle"] for it in self.items.values()]
+            pending = sum(1 for h in handles if self._request_resume(h))
+            deadline = time.time() + SHUTDOWN_RESUME_WAIT
+            while pending > 0 and time.time() < deadline:
+                with self._alert_lock:
+                    if self.session.wait_for_alert(500) is None:
+                        continue
+                    for a in self.session.pop_alerts():
+                        if isinstance(a, lt.save_resume_data_alert):
+                            self._write_resume(a)
+                            pending -= 1
+                        elif isinstance(a, lt.save_resume_data_failed_alert):
+                            pending -= 1
+            self._save_queue()
+        except Exception:
+            pass
+
     # -- adding / removing ------------------------------------------------
     def add(
         self,
         source: str,
         save_path: str,
-        min_seeders: int = 0,
-        sequential: bool = False,
+        opts: Optional[Dict[str, Any]] = None,
+        *,
         paused: bool = False,
         persist: bool = True,
+        resume_id: Optional[str] = None,
+        restored: bool = False,
     ) -> str:
+        o = {**DEFAULT_OPTS, **(opts or {})}
         source = source.strip().strip('"').strip("'")
-        if source.lower().startswith("magnet:"):
+        is_magnet = source.lower().startswith("magnet:")
+
+        torrent_path: Optional[Path] = None
+        if is_magnet:
             if "xt=urn:bt" not in source.lower():
                 raise ValueError("Magnet link is missing the xt=urn:btih:… part.")
-            params = lt.parse_magnet_uri(source)
         else:
-            p = Path(source).expanduser()
-            if not p.is_file() or p.suffix.lower() != ".torrent":
+            torrent_path = Path(source).expanduser()
+            if not torrent_path.is_file() or torrent_path.suffix.lower() != ".torrent":
                 raise ValueError(f"Not a magnet link or .torrent file: {source[:80]}")
-            params = lt.add_torrent_params()
-            params.ti = lt.torrent_info(str(p))
-            source = str(p.resolve())
+            source = str(torrent_path.resolve())
 
         save = Path(save_path).expanduser()
+        if ALLOWED_ROOT is not None:
+            try:
+                save.resolve().relative_to(ALLOWED_ROOT)
+            except ValueError:
+                raise PermissionError(f"Downloads are restricted to {ALLOWED_ROOT}")
         save.mkdir(parents=True, exist_ok=True)
         if not os.access(save, os.W_OK):
             raise PermissionError(f"Folder is not writable: {save}")
 
+        # Prefer fast-resume data; fall back to a plain add.
+        params = self._load_resume(resume_id)
+        used_resume = params is not None
+        if params is None:
+            if is_magnet:
+                params = lt.parse_magnet_uri(source)
+            else:
+                params = lt.add_torrent_params()
+                params.ti = lt.torrent_info(str(torrent_path))
+        elif torrent_path is not None and getattr(params, "ti", None) is None:
+            params.ti = lt.torrent_info(str(torrent_path))
         params.save_path = str(save)
         params.storage_mode = lt.storage_mode_t.storage_mode_sparse
-        if sequential:
-            params.flags |= lt.torrent_flags.sequential_download
 
         try:
             handle = self.session.add_torrent(params)
@@ -290,17 +456,30 @@ class TorrentManager:
                 raise ValueError("That torrent is already in the list.") from e
             raise
 
+        if used_resume:                       # normalise flags restored from resume data
+            handle.set_flags(lt.torrent_flags.auto_managed)
+            handle.resume()
+        if o["sequential"]:
+            handle.set_flags(lt.torrent_flags.sequential_download)
+        handle.set_download_limit(_kb_to_limit(o["down_kb"]))
+        handle.set_upload_limit(_kb_to_limit(o["up_kb"]))
+
         hid = _hash_of(handle)
         with self.lock:
             if hid in self.items:
                 raise ValueError("That torrent is already in the list.")
             status = handle.status()
             self.items[hid] = dict(
-                id=hid, handle=handle, source=source, save_path=str(save),
-                min_seeders=int(min_seeders), sequential=bool(sequential),
-                added_at=datetime.now().isoformat(timespec="seconds"), added_ts=time.time(),
-                name=status.name or hid, total_size=0, num_files=0, meta_done=False,
-                waiting_seeds=False, wait_started=0.0, finished_at=None, warning=None,
+                id=hid, handle=handle, source=source,
+                base_path=o["base_path"] or str(save), save_path=str(save),
+                min_seeders=int(o["min_seeders"]), sequential=bool(o["sequential"]),
+                seed_policy=dict(o["seed_policy"]), sort_mode=o["sort_mode"], sorted=bool(o["sorted"]),
+                down_kb=int(o["down_kb"]), up_kb=int(o["up_kb"]), file_prios=o["file_prios"],
+                added_at=o["added_at"] or datetime.now().isoformat(timespec="seconds"),
+                added_ts=time.time(), name=status.name or hid, total_size=0, num_files=0,
+                meta_done=False, waiting_seeds=False, wait_started=0.0,
+                finished_at=None, finished_ts=None, done_seeding=False,
+                warning=None, restored=restored,
             )
         if paused:
             self.pause(hid, save=False)
@@ -321,10 +500,14 @@ class TorrentManager:
             self.session.remove_torrent(it["handle"], option)
         except Exception as e:
             self.log(f"Remove failed: {e}")
+        try:
+            (RESUME_DIR / f"{hid}.fastresume").unlink(missing_ok=True)
+        except OSError:
+            pass
         self.log(f"Removed → {it['name']}" + (" (files deleted)" if delete_files else ""))
         self._save_queue()
 
-    # -- pause / resume ---------------------------------------------------
+    # -- pause / resume / queue ------------------------------------------
     def pause(self, hid: str, save: bool = True) -> None:
         it = self.items.get(hid)
         if it and it["handle"].is_valid():
@@ -354,17 +537,178 @@ class TorrentManager:
             if it["finished_at"]:
                 self.remove(hid)
 
+    def queue_move(self, hid: str, where: str) -> None:
+        it = self.items.get(hid)
+        if it and it["handle"].is_valid():
+            fn = getattr(it["handle"], f"queue_position_{where}", None)
+            if fn:
+                fn()
+
+    def recheck(self, hid: str) -> None:
+        it = self.items.get(hid)
+        if it and it["handle"].is_valid():
+            it["handle"].force_recheck()
+            self.log(f"Force recheck → {it['name']}")
+
+    def reannounce(self, hid: str) -> None:
+        it = self.items.get(hid)
+        if it and it["handle"].is_valid():
+            it["handle"].force_reannounce()
+            try:
+                it["handle"].force_dht_announce()
+            except Exception:
+                pass
+            self.log(f"Re-announce → {it['name']}")
+
+    # -- per-torrent options ---------------------------------------------
+    def set_torrent_options(self, hid: str, down_kb: int, up_kb: int, policy: Dict[str, Any]) -> None:
+        it = self.items.get(hid)
+        if not it:
+            return
+        it["down_kb"], it["up_kb"] = int(down_kb), int(up_kb)
+        it["seed_policy"] = dict(policy)
+        it["handle"].set_download_limit(_kb_to_limit(down_kb))
+        it["handle"].set_upload_limit(_kb_to_limit(up_kb))
+        self._save_queue()
+        self.log(f"Updated limits/seeding → {it['name']}")
+
+    def get_options(self, hid: str) -> Optional[Dict[str, Any]]:
+        it = self.items.get(hid)
+        if not it:
+            return None
+        return dict(down_kb=it["down_kb"], up_kb=it["up_kb"], seed_policy=dict(it["seed_policy"]))
+
+    # -- file selection ---------------------------------------------------
+    def get_files(self, hid: str) -> List[Dict[str, Any]]:
+        it = self.items.get(hid)
+        if not it or not it["meta_done"] or not it["handle"].is_valid():
+            return []
+        fs = it["handle"].torrent_info().files()
+        n = fs.num_files()
+        prios = it["file_prios"] if it["file_prios"] and len(it["file_prios"]) == n else [4] * n
+        return [
+            dict(Download=prios[i] > 0, File=fs.file_path(i), Size=format_size(fs.file_size(i)))
+            for i in range(n)
+        ]
+
+    def file_progress(self, hid: str) -> List[Dict[str, Any]]:
+        it = self.items.get(hid)
+        if not it or not it["meta_done"] or not it["handle"].is_valid():
+            return []
+        h = it["handle"]
+        fs = h.torrent_info().files()
+        prog = h.file_progress()
+        return [
+            dict(File=fs.file_path(i), Size=format_size(fs.file_size(i)),
+                 Done=round(100.0 * prog[i] / max(fs.file_size(i), 1), 1))
+            for i in range(fs.num_files())
+        ]
+
+    def set_file_selection(self, hid: str, selected: List[bool]) -> None:
+        it = self.items.get(hid)
+        if not it or not it["meta_done"] or len(selected) != it["num_files"]:
+            return
+        old = it["file_prios"] or [4] * it["num_files"]
+        new = [4 if x else 0 for x in selected]
+        it["file_prios"] = new
+        if not it["waiting_seeds"]:
+            it["handle"].prioritize_files(new)
+        if it["finished_at"] and any(n > 0 and o == 0 for n, o in zip(new, old)):
+            it.update(finished_at=None, finished_ts=None, done_seeding=False)
+            self.resume(hid)
+        self._save_queue()
+        self.log(f"File selection updated → {it['name']} ({sum(selected)}/{len(selected)} files)")
+
+    # -- detail views -------------------------------------------------------
+    def list_basic(self) -> List[tuple]:
+        with self.lock:
+            return [(hid, it["name"]) for hid, it in self.items.items()]
+
+    def get_peers(self, hid: str) -> List[Dict[str, Any]]:
+        it = self.items.get(hid)
+        if not it or not it["handle"].is_valid():
+            return []
+        rows = []
+        for pi in it["handle"].get_peer_info()[:200]:
+            try:
+                ip = f"{pi.ip[0]}:{pi.ip[1]}"
+            except Exception:
+                ip = str(pi.ip)
+            rows.append({
+                "Peer": ip,
+                "Client": _to_text(pi.client),
+                "↓ KB/s": round(pi.down_speed / 1024, 1),
+                "↑ KB/s": round(pi.up_speed / 1024, 1),
+                "Progress %": round(pi.progress * 100, 1),
+                "Seed": bool(pi.flags & lt.peer_info.seed),
+            })
+        return rows
+
+    def get_trackers(self, hid: str) -> List[Dict[str, Any]]:
+        it = self.items.get(hid)
+        if not it or not it["handle"].is_valid():
+            return []
+        rows = []
+        try:
+            for t in it["handle"].trackers():
+                msg = t.get("message", "") or ""
+                if not msg:
+                    for ep in t.get("endpoints", []) or []:
+                        for ih in ep.get("info_hashes", []) or []:
+                            msg = ih.get("message") or msg
+                        msg = msg or ep.get("message", "") or ""
+                rows.append({"URL": t.get("url", ""), "Tier": t.get("tier", 0),
+                             "Fails": t.get("fails", 0), "Message": msg})
+        except Exception:
+            pass
+        return rows
+
+    def get_info(self, hid: str) -> Dict[str, str]:
+        it = self.items.get(hid)
+        if not it or not it["handle"].is_valid():
+            return {}
+        h = it["handle"]
+        s = h.status()
+        info = {
+            "Info hash": hid, "Source": it["source"][:200], "Save path": it["save_path"],
+            "Added": it["added_at"], "Finished": it["finished_at"] or "—",
+            "Availability (copies)": f"{s.distributed_copies:.2f}",
+            "Downloaded (all time)": format_size(s.all_time_download),
+            "Uploaded (all time)": format_size(s.all_time_upload),
+            "Seeds / peers in swarm": f"{max(s.list_seeds, 0)} / {max(s.list_peers, 0)}",
+            "Pieces": f"{s.num_pieces}",
+        }
+        if it["meta_done"]:
+            ti = h.torrent_info()
+            for label, fn in (
+                ("Total size", lambda: format_size(ti.total_size())),
+                ("Files", lambda: str(ti.num_files())),
+                ("Piece length", lambda: format_size(ti.piece_length())),
+                ("Creator", lambda: ti.creator() or "—"),
+                ("Comment", lambda: ti.comment() or "—"),
+                ("Private", lambda: "yes" if ti.priv() else "no"),
+            ):
+                try:
+                    info[label] = fn()
+                except Exception:
+                    pass
+        return info
+
     # -- persistence ------------------------------------------------------
     def _save_queue(self) -> None:
         with self.lock:
-            data = [
-                dict(
-                    source=it["source"], save_path=it["save_path"], min_seeders=it["min_seeders"],
-                    sequential=it["sequential"], added_at=it["added_at"],
-                    paused=_is_user_paused(it["handle"]) if it["handle"].is_valid() else False,
-                )
-                for it in self.items.values() if not it["finished_at"]
-            ]
+            data = []
+            for hid, it in self.items.items():
+                if it["done_seeding"] or not it["handle"].is_valid():
+                    continue
+                data.append(dict(
+                    id=hid, source=it["source"], base_path=it["base_path"],
+                    save_path=it["save_path"], sorted=it["sorted"],
+                    min_seeders=it["min_seeders"], sequential=it["sequential"],
+                    seed_policy=it["seed_policy"], sort_mode=it["sort_mode"],
+                    down_kb=it["down_kb"], up_kb=it["up_kb"], file_prios=it["file_prios"],
+                    added_at=it["added_at"], paused=_is_user_paused(it["handle"]),
+                ))
         with _FILE_LOCK:
             _write_json(QUEUE_FILE, data)
 
@@ -374,8 +718,10 @@ class TorrentManager:
         for q in queue:
             try:
                 self.add(
-                    q["source"], q["save_path"], q.get("min_seeders", 0),
-                    q.get("sequential", False), paused=q.get("paused", False), persist=False,
+                    q["source"], q.get("save_path") or q["base_path"],
+                    {k: q.get(k, DEFAULT_OPTS[k]) for k in DEFAULT_OPTS},
+                    paused=q.get("paused", False), persist=False,
+                    resume_id=q.get("id"), restored=True,
                 )
             except Exception as e:
                 self.log(f"Could not restore a queued torrent: {e}")
@@ -384,12 +730,29 @@ class TorrentManager:
 
     # -- monitor thread ---------------------------------------------------
     def _monitor(self) -> None:
-        while True:
+        while not self._stopping:
             try:
+                self._process_alerts()
                 self._tick()
             except Exception as e:
                 self.log(f"Monitor error: {type(e).__name__}: {e}")
             time.sleep(MONITOR_INTERVAL)
+
+    def _stop_seeding(self, it: Dict[str, Any], reason: str) -> None:
+        h = it["handle"]
+        h.unset_flags(lt.torrent_flags.auto_managed)
+        h.pause()
+        it["done_seeding"] = True
+        self.log(f"Stopped seeding ({reason}) → {it['name']}")
+
+    def _sort_dest(self, it: Dict[str, Any], ti) -> str:
+        parts: List[str] = []
+        mode = it["sort_mode"]
+        if mode in ("type", "type_month"):
+            parts.append(categorize(ti))
+        if mode in ("month", "type_month"):
+            parts.append(datetime.now().strftime("%Y-%m"))
+        return str(Path(it["base_path"]).joinpath(*parts))
 
     def _tick(self) -> None:
         now = time.time()
@@ -403,12 +766,33 @@ class TorrentManager:
                 continue
             s = h.status()
 
-            # Metadata arrived -----------------------------------------
+            # 1) Metadata arrived ----------------------------------------
             if s.has_metadata and not it["meta_done"]:
                 ti = h.torrent_info()
                 it.update(meta_done=True, name=ti.name(), total_size=ti.total_size(),
                           num_files=ti.num_files(), warning=None)
                 self.log(f"Metadata OK → {ti.name()} ({format_size(ti.total_size())})")
+
+                # Restore saved file selection
+                prios = it["file_prios"]
+                if prios and len(prios) == it["num_files"]:
+                    h.prioritize_files(prios)
+                else:
+                    it["file_prios"] = None
+
+                # Auto-sort into subfolders
+                if it["sort_mode"] != "off" and not it["sorted"]:
+                    try:
+                        dest = self._sort_dest(it, ti)
+                        if dest != it["save_path"]:
+                            Path(dest).mkdir(parents=True, exist_ok=True)
+                            h.move_storage(dest)
+                            it["save_path"] = dest
+                            self.log(f"Sorted into → {dest}")
+                        it["sorted"] = True
+                    except Exception as e:
+                        self.log(f"Auto-sort failed: {e}")
+
                 try:
                     if shutil.disk_usage(it["save_path"]).free < ti.total_size():
                         it["warning"] = (
@@ -417,6 +801,7 @@ class TorrentManager:
                         )
                 except OSError:
                     pass
+
                 if it["min_seeders"] > 0 and not _is_user_paused(h):
                     h.prioritize_files([0] * it["num_files"])     # hold downloading
                     it.update(waiting_seeds=True, wait_started=now)
@@ -426,14 +811,14 @@ class TorrentManager:
                 it["warning"] = ("No metadata yet. The magnet may be dead, or the network may be "
                                  "blocking BitTorrent (DHT/UDP).")
 
-            # Seeder gate ----------------------------------------------
+            # 2) Seeder gate ---------------------------------------------
             if it["waiting_seeds"]:
                 # Idle (priority-0) connections to other seeds get dropped, so also look at the
                 # swarm-wide counts reported by trackers/DHT.
                 swarm = max(s.num_seeds, s.list_seeds, s.num_complete, 0)
                 timed_out = now - it["wait_started"] > SEED_WAIT_TIMEOUT
                 if swarm >= it["min_seeders"] or timed_out:
-                    h.prioritize_files([4] * it["num_files"])
+                    h.prioritize_files(it["file_prios"] or [4] * it["num_files"])
                     it["waiting_seeds"] = False
                     self.log(
                         f"{swarm} seeders found, starting" if not timed_out
@@ -441,22 +826,47 @@ class TorrentManager:
                     )
                 continue
 
-            # Completion -----------------------------------------------
+            # 3) Completion ----------------------------------------------
             if (it["meta_done"] and not it["finished_at"]
                     and _state_name(s) in ("finished", "seeding")):
                 it["finished_at"] = datetime.now().isoformat(timespec="seconds")
+                it["finished_ts"] = now
                 self.log(f"Finished → {it['name']}")
-                with self.lock:
-                    self.toasts.append(f"Finished: {it['name']}")
+                if not it["restored"]:
+                    with self.lock:
+                        self.toasts.append(f"Finished: {it['name']}")
                 add_to_history(dict(
                     name=it["name"], info_hash=it["id"], source=it["source"],
                     save_path=it["save_path"], total_size=it["total_size"],
                     finished_at=it["finished_at"], status="completed",
                 ))
-                if self.stop_on_finish:
-                    h.unset_flags(lt.torrent_flags.auto_managed)
-                    h.pause()
+                self._request_resume(h)
+                if it["seed_policy"]["mode"] == "stop":
+                    self._stop_seeding(it, "policy: stop when finished")
                 dirty = True
+
+            # 4) Seeding policy ------------------------------------------
+            if it["finished_at"] and not it["done_seeding"] and not _is_user_paused(h):
+                pol = it["seed_policy"]
+                if pol["mode"] == "ratio":
+                    base = max(s.all_time_download, s.total_wanted, 1)
+                    if s.all_time_upload / base >= pol["ratio"]:
+                        self._stop_seeding(it, f"ratio {pol['ratio']:.2f} reached")
+                        dirty = True
+                elif pol["mode"] == "time" and it["finished_ts"]:
+                    if now - it["finished_ts"] >= pol["minutes"] * 60:
+                        self._stop_seeding(it, f"{pol['minutes']} min elapsed")
+                        dirty = True
+
+        # 5) Periodic fast-resume data -----------------------------------
+        if now - self._last_resume > RESUME_INTERVAL:
+            self._last_resume = now
+            for it in items:
+                try:
+                    if it["handle"].need_save_resume_data():
+                        self._request_resume(it["handle"])
+                except Exception:
+                    self._request_resume(it["handle"])
 
         if dirty:
             self._save_queue()
@@ -472,7 +882,7 @@ class TorrentManager:
                 continue
             s = h.status()
             err = _error_text(s)
-            total = it["total_size"] or s.total_wanted
+            total = s.total_wanted if (it["meta_done"] and s.total_wanted) else it["total_size"]
             done = s.total_wanted_done
             rate = s.download_rate
             finished = bool(it["finished_at"])
@@ -492,6 +902,12 @@ class TorrentManager:
             if not finished and rate > 0 and total > done:
                 eta = (total - done) / rate
 
+            try:
+                qpos = h.queue_position()
+            except Exception:
+                qpos = -1
+
+            ratio = s.all_time_upload / max(s.all_time_download, s.total_wanted, 1)
             rows.append(dict(
                 id=it["id"], name=it["name"] or s.name, label=label, error=err,
                 warning=it["warning"], save_path=it["save_path"], finished=finished,
@@ -499,7 +915,9 @@ class TorrentManager:
                 progress=1.0 if finished else (0.0 if it["waiting_seeds"] else float(s.progress)),
                 down=rate, up=s.upload_rate, seeds=s.num_seeds, peers=s.num_peers,
                 min_seeders=it["min_seeders"], waiting=it["waiting_seeds"], eta=eta,
+                ratio=ratio, qpos=qpos if qpos >= 0 else 10 ** 9, added_ts=it["added_ts"],
             ))
+        rows.sort(key=lambda r: (r["qpos"], r["added_ts"]))
         return rows
 
 
@@ -527,10 +945,9 @@ def browse_folder(initial: str) -> Optional[str]:
             [sys.executable, "-c", _BROWSE_SNIPPET, initial or str(Path.home())],
             capture_output=True, text=True, timeout=300,
         )
-        chosen = out.stdout.strip()
-        return chosen or None
-    except Exception as e:
-        st.session_state.browse_error = f"Folder browser failed: {e}"
+        return out.stdout.strip() or None
+    except Exception:
+        st.session_state.browse_error = True
         return None
 
 
@@ -544,6 +961,43 @@ def open_folder(path: str) -> None:
             subprocess.Popen(["xdg-open", path])
     except Exception:
         pass
+
+
+def _configured_password() -> Optional[str]:
+    pw = os.environ.get("TORRENT_APP_PASSWORD")
+    if pw:
+        return pw
+    try:
+        return st.secrets.get("password")
+    except Exception:
+        return None
+
+
+def require_login() -> Optional[str]:
+    """Password gate. Returns the configured password (or None if the gate is off)."""
+    pw = _configured_password()
+    if not pw or st.session_state.get("authed"):
+        return pw
+    st.markdown("### 🔒 Locked")
+    with st.form("login"):
+        entered = st.text_input("Password", type="password")
+        go = st.form_submit_button("Unlock", type="primary")
+    if go:
+        ss = st.session_state
+        if time.time() < ss.get("locked_until", 0):
+            st.error("Too many attempts. Wait a minute and try again.")
+        elif hmac.compare_digest(entered.encode(), pw.encode()):
+            ss.authed = True
+            ss.fails = 0
+            st.rerun()
+        else:
+            ss.fails = ss.get("fails", 0) + 1
+            time.sleep(1)                    # slow down guessing
+            if ss.fails >= 5:
+                ss.locked_until = time.time() + 60
+                ss.fails = 0
+            st.error("Wrong password.")
+    st.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -565,7 +1019,7 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.markdown("## 🧲 Torrent & Magnet Downloader")
-st.caption("Multiple downloads · Live progress · Speed limits · History · Seeders control")
+st.caption("Multiple downloads · File selection · Seeding rules · Limits · Queue · Peers & trackers")
 
 if not LIBTORRENT_OK:
     st.error(
@@ -575,14 +1029,26 @@ if not LIBTORRENT_OK:
     )
     st.stop()
 
+APP_PASSWORD = require_login()
 mgr = get_manager()
 
 # ---------------------------------------------------------------------------
 # Session-state defaults
 # ---------------------------------------------------------------------------
-st.session_state.setdefault("save_path_input", str(DEFAULT_DOWNLOAD_DIR.resolve()))
-st.session_state.setdefault("source_input", "")
-st.session_state.setdefault("uploader_n", 0)
+ss0 = st.session_state
+ss0.setdefault("save_path_input", str(DEFAULT_DOWNLOAD_DIR.resolve()))
+ss0.setdefault("source_input", "")
+ss0.setdefault("uploader_n", 0)
+ss0.setdefault("files_nonce", 0)
+
+
+def _policy_from_state() -> Dict[str, Any]:
+    ss = st.session_state
+    return {
+        "mode": SEED_MODES[ss.get("seed_mode_label", "Stop when finished")],
+        "ratio": float(ss.get("seed_ratio", 1.0)),
+        "minutes": int(ss.get("seed_minutes", 60)),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -606,19 +1072,30 @@ def _add_cb() -> None:
         dest.write_bytes(up.getvalue())
         sources.append(str(dest))
 
+    opts = dict(
+        min_seeders=ss.get("min_seeders", 0), sequential=ss.get("sequential", False),
+        seed_policy=_policy_from_state(), sort_mode=SORT_MODES[ss.get("sort_label", "Off")],
+        base_path=ss.save_path_input,
+    )
     msgs = []
     if not sources:
         msgs.append(("warning", "Paste a magnet link, a .torrent path, or upload a .torrent file."))
     for src in sources:
+        short = src if len(src) <= 70 else src[:70] + "…"
         try:
-            mgr.add(src, ss.save_path_input, ss.min_seeders, ss.sequential)
-            msgs.append(("success", f"Added: {src[:70]}{'…' if len(src) > 70 else ''}"))
+            mgr.add(src, ss.save_path_input, opts)
+            msgs.append(("success", f"Added: {short}"))
         except Exception as e:
-            msgs.append(("error", f"{src[:50]}… → {e}" if len(src) > 50 else f"{src} → {e}"))
+            msgs.append(("error", f"{short} → {e}"))
     ss.add_messages = msgs
     if any(k == "success" for k, _ in msgs):
         ss.source_input = ""
         ss.uploader_n += 1       # new key → empties the file uploader
+
+
+def _select_all_cb(hid: str, n: int, value: bool) -> None:
+    mgr.set_file_selection(hid, [value] * n if value else [True] + [False] * (n - 1))
+    st.session_state.files_nonce += 1          # re-key the editor so it shows the new state
 
 
 # ---------------------------------------------------------------------------
@@ -634,17 +1111,33 @@ with st.sidebar:
         st.button("📂", help="Browse for folder", on_click=_browse_cb, use_container_width=True)
     if st.session_state.pop("browse_error", None):
         st.warning("Folder picker unavailable here — type the path instead.")
+    if ALLOWED_ROOT:
+        st.caption(f"Restricted to `{ALLOWED_ROOT}`")
+
+    st.selectbox("Auto-sort finished downloads", list(SORT_MODES), key="sort_label",
+                 help="Moves the torrent into a subfolder once metadata is known: "
+                      "Video / Audio / Documents / Software / … and/or YYYY-MM.")
 
     st.markdown("---")
-    st.markdown("### ⚙️ Options")
+    st.markdown("### ⚙️ Defaults for new torrents")
     st.number_input("Minimum seeders", 0, 200, 0, key="min_seeders",
                     help="Hold the download until this many seeders are seen (0 = start at once). "
                          "Gives up after 10 minutes and starts anyway.")
     st.toggle("Sequential download", key="sequential",
-              help="Download pieces in order (useful for previewing media). Slightly less swarm-friendly.")
-    mgr.stop_on_finish = st.toggle("Stop when finished (don't seed)", value=True)
+              help="Download pieces in order (useful for previewing media).")
+    seed_label = st.selectbox("After finishing", list(SEED_MODES), key="seed_mode_label")
+    st.number_input("Target ratio", 0.1, 100.0, 1.0, step=0.1, key="seed_ratio",
+                    disabled=SEED_MODES[seed_label] != "ratio")
+    st.number_input("Seed for (minutes)", 1, 100_000, 60, step=10, key="seed_minutes",
+                    disabled=SEED_MODES[seed_label] != "time")
+
+    st.markdown("---")
+    st.markdown("### 🚦 Global limits")
+    max_dl = st.number_input("Max simultaneous downloads", 1, 50, 3,
+                             help="Extra torrents wait in the queue; use ▲/▼ to reorder.")
     down_kb = st.number_input("Download limit (KB/s, 0 = ∞)", 0, 10_000_000, 0, step=500)
     up_kb = st.number_input("Upload limit (KB/s, 0 = ∞)", 0, 10_000_000, 0, step=100)
+    mgr.set_active_limits(int(max_dl))
     mgr.set_limits(int(down_kb), int(up_kb))
 
     st.markdown("---")
@@ -662,6 +1155,17 @@ with st.sidebar:
                 st.button("Re-add", key=f"hist_{i}", on_click=_readd_cb, args=(src,),
                           use_container_width=True)
         st.button("Clear history", on_click=clear_history, use_container_width=True)
+
+    if APP_PASSWORD:
+        st.markdown("---")
+        if st.button("🔒 Log out", use_container_width=True):
+            st.session_state.authed = False
+            st.rerun()
+    else:
+        addr = (st.get_option("server.address") or "").strip()
+        if addr not in ("", "localhost", "127.0.0.1"):
+            st.warning("Server is network-accessible and no password is set. "
+                       "Set TORRENT_APP_PASSWORD.")
 
 # ---------------------------------------------------------------------------
 # Add torrents
@@ -681,6 +1185,7 @@ st.button("▶  Add to queue", type="primary", on_click=_add_cb)
 
 for kind, msg in st.session_state.pop("add_messages", []):
     getattr(st, kind)(msg)
+
 
 # ---------------------------------------------------------------------------
 # Live view (refreshes itself; the rest of the page is not re-run)
@@ -711,8 +1216,12 @@ def live_view() -> None:
 
     for r in rows:
         with st.container(border=True):
-            c_name, c_pause, c_open, c_rm = st.columns([8, 1.2, 0.8, 0.8])
+            c_name, c_up, c_dn, c_pause, c_open, c_rm = st.columns([6, 0.6, 0.6, 1.3, 0.8, 0.8])
             c_name.markdown(f"**{r['name']}**  \n`{r['label']}`")
+            c_up.button("▲", key=f"qu_{r['id']}", help="Move up the queue",
+                        on_click=mgr.queue_move, args=(r["id"], "up"), use_container_width=True)
+            c_dn.button("▼", key=f"qd_{r['id']}", help="Move down the queue",
+                        on_click=mgr.queue_move, args=(r["id"], "down"), use_container_width=True)
             if r["paused"]:
                 c_pause.button("⏯ Resume", key=f"res_{r['id']}", on_click=mgr.resume,
                                args=(r["id"],), use_container_width=True)
@@ -731,7 +1240,8 @@ def live_view() -> None:
             st.caption(
                 f"{format_size(r['done'])} / {format_size(r['total'])}  ·  "
                 f"↓ {format_speed(r['down'])}  ·  ↑ {format_speed(r['up'])}  ·  "
-                f"Seeds {r['seeds']}  ·  Peers {r['peers']}  ·  ETA {format_eta(r['eta'])}"
+                f"Seeds {r['seeds']}  ·  Peers {r['peers']}  ·  ETA {format_eta(r['eta'])}  ·  "
+                f"Ratio {r['ratio']:.2f}"
                 + (f"  ·  waiting for ≥ {r['min_seeders']} seeders" if r["waiting"] else "")
             )
             if r["error"]:
@@ -746,8 +1256,133 @@ def live_view() -> None:
 
 live_view()
 
+
+# ---------------------------------------------------------------------------
+# Detail panels (small self-refreshing fragments so edits aren't clobbered)
+# ---------------------------------------------------------------------------
+@st.fragment(run_every=3)
+def file_progress_view(hid: str) -> None:
+    rows = mgr.file_progress(hid)
+    if rows:
+        st.dataframe(
+            pd.DataFrame(rows), hide_index=True, use_container_width=True,
+            column_config={"Done": st.column_config.ProgressColumn(
+                "Done", min_value=0, max_value=100, format="%.0f%%")},
+        )
+
+
+@st.fragment(run_every=3)
+def peers_view(hid: str) -> None:
+    peers = mgr.get_peers(hid)
+    st.caption(f"{len(peers)} connected peer(s)")
+    if peers:
+        st.dataframe(pd.DataFrame(peers), hide_index=True, use_container_width=True)
+    st.markdown("**Trackers**")
+    trackers = mgr.get_trackers(hid)
+    if trackers:
+        st.dataframe(pd.DataFrame(trackers), hide_index=True, use_container_width=True)
+    else:
+        st.caption("No tracker data (DHT-only magnet or metadata not loaded yet).")
+
+
+@st.fragment(run_every=3)
+def info_view(hid: str) -> None:
+    info = mgr.get_info(hid)
+    if info:
+        st.dataframe(pd.DataFrame({"Property": list(info), "Value": list(info.values())}),
+                     hide_index=True, use_container_width=True)
+
+
+def details_section() -> None:
+    st.markdown("---")
+    st.markdown("#### 🔍 Torrent details")
+    basics = mgr.list_basic()
+    if not basics:
+        st.caption("Add a torrent to see its files, peers, trackers and per-torrent settings.")
+        return
+    names = dict(basics)
+    ids = list(names)
+    if st.session_state.get("detail_id") not in ids:
+        st.session_state.pop("detail_id", None)
+    hid = st.selectbox("Torrent", ids, format_func=lambda x: names.get(x, x)[:90], key="detail_id")
+
+    tab_files, tab_peers, tab_opts, tab_info = st.tabs(
+        ["📄 Files", "🌐 Peers & trackers", "🎚 Limits & seeding", "ℹ️ Info"]
+    )
+
+    with tab_files:
+        files = mgr.get_files(hid)
+        if not files:
+            st.info("The file list appears once metadata has been downloaded.")
+        else:
+            st.caption("Untick files you don't want, then press Apply. "
+                       "Unticked files are skipped; re-ticking later resumes them.")
+            edited = st.data_editor(
+                pd.DataFrame(files), hide_index=True, use_container_width=True,
+                key=f"files_{hid}_{st.session_state.files_nonce}",
+                disabled=["File", "Size"],
+                column_config={"Download": st.column_config.CheckboxColumn("Download")},
+            )
+            b1, b2, b3, _ = st.columns([1.2, 1.2, 1.2, 4])
+            if b1.button("Apply selection", type="primary", key=f"apply_{hid}"):
+                sel = edited["Download"].tolist()
+                if not any(sel):
+                    st.error("Select at least one file (or remove the torrent).")
+                else:
+                    mgr.set_file_selection(hid, sel)
+                    st.success(f"Downloading {sum(sel)} of {len(sel)} files.")
+            b2.button("Select all", key=f"all_{hid}", on_click=_select_all_cb,
+                      args=(hid, len(files), True))
+            b3.button("Only first", key=f"none_{hid}", on_click=_select_all_cb,
+                      args=(hid, len(files), False),
+                      help="Keep only the first file selected, then tick the ones you want.")
+            with st.expander("Per-file progress"):
+                file_progress_view(hid)
+
+    with tab_peers:
+        p1, p2, _ = st.columns([1.3, 1.3, 5])
+        p1.button("Re-announce", key=f"ann_{hid}", on_click=mgr.reannounce, args=(hid,),
+                  help="Ask trackers and DHT for fresh peers")
+        p2.button("Force recheck", key=f"chk_{hid}", on_click=mgr.recheck, args=(hid,),
+                  help="Re-verify files on disk")
+        peers_view(hid)
+
+    with tab_opts:
+        cur = mgr.get_options(hid)
+        if not cur:
+            st.info("This torrent is no longer in the list.")
+        else:
+            pol = cur["seed_policy"]
+            labels = list(SEED_MODES)
+            with st.form(f"opts_{hid}"):
+                c1, c2 = st.columns(2)
+                d = c1.number_input("Download limit (KB/s, 0 = ∞)", 0, 10_000_000,
+                                    cur["down_kb"], step=100, key=f"dl_{hid}")
+                u = c2.number_input("Upload limit (KB/s, 0 = ∞)", 0, 10_000_000,
+                                    cur["up_kb"], step=100, key=f"ul_{hid}")
+                mode_label = st.selectbox(
+                    "After finishing", labels, key=f"sm_{hid}",
+                    index=list(SEED_MODES.values()).index(pol["mode"]))
+                c3, c4 = st.columns(2)
+                ratio = c3.number_input("Target ratio", 0.1, 100.0, float(pol["ratio"]),
+                                        step=0.1, key=f"sr_{hid}")
+                mins = c4.number_input("Seed for (minutes)", 1, 100_000, int(pol["minutes"]),
+                                       step=10, key=f"st_{hid}")
+                if st.form_submit_button("Save", type="primary"):
+                    mgr.set_torrent_options(
+                        hid, int(d), int(u),
+                        {"mode": SEED_MODES[mode_label], "ratio": float(ratio), "minutes": int(mins)})
+                    st.success("Saved.")
+
+    with tab_info:
+        info_view(hid)
+
+
+details_section()
+
 st.markdown("---")
 st.caption(
     "Torrents keep running while this app is running, even if you close the browser tab. "
-    "Unfinished torrents are restored the next time you start the app."
+    "On a clean exit (Ctrl+C) fast-resume data is saved and unfinished or seeding torrents are "
+    "restored the next time you start the app."
 )
